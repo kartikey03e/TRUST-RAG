@@ -14,6 +14,7 @@ TRUST-RAG/
 ├── config/               # YAML hyperparameters & experiment configs
 ├── data/                 # Raw & processed datasets
 ├── src/                  # Core library modules
+├── dashboard/            # Streamlit results dashboard
 ├── notebooks/            # Analysis & visualization notebooks
 ├── experiments/          # Runnable experiment scripts
 └── results/              # All experiment outputs (JSONL, JSON, PNG)
@@ -53,6 +54,16 @@ python experiments/run_ablation.py --split val
 # 5. Generate publication figures & LaTeX/Markdown tables
 python experiments/generate_figures.py --split val
 ```
+
+## Results Dashboard
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r dashboard/requirements.txt
+.venv/bin/streamlit run dashboard/app.py
+```
+
+Opens at http://localhost:8501. It only reads the files in `results/`.
 
 ## Hardware
 
