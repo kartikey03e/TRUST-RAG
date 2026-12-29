@@ -21,12 +21,15 @@ Usage
 
 from __future__ import annotations
 
-import re
+import hashlib
+import json
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from src.config import get_default_config, resolve_path
+from src.decision_extractor import parse_decision
 from src.retriever import EvidenceBlock
 from src.utils import (
     append_jsonl,
@@ -52,6 +55,9 @@ class GenerationResult:
     raw_output: str
     model_name: str
     generation_time: float = 0.0
+    finish_reason: str = ""  # "stop" = finished; "length" = hit the token limit
+    followup_output: str | None = None  # decision-only reply, if one was needed
+    settings_id: str = ""  # fingerprint of the prompt and generation settings
 
     def to_dict(self) -> dict:
         return {
@@ -63,6 +69,9 @@ class GenerationResult:
             "raw_output": self.raw_output,
             "model_name": self.model_name,
             "generation_time": round(self.generation_time, 3),
+            "finish_reason": self.finish_reason,
+            "followup_output": self.followup_output,
+            "settings_id": self.settings_id,
         }
 
 
@@ -73,7 +82,7 @@ class BiomedicalGenerator:
         self,
         model_name: str,
         prompt_template: str,
-        max_new_tokens: int = 256,
+        max_new_tokens: int = 768,
         temperature: float = 0.1,
         top_p: float = 0.9,
         repetition_penalty: float = 1.1,
@@ -83,6 +92,10 @@ class BiomedicalGenerator:
         device: str = "cuda",
         backend: str = "hf",
         local_name: str | None = None,
+        followup_template: str | None = None,
+        followup_max_tokens: int = 16,
+        context_window: int = 4096,
+        seed: int = 42,
     ):
         self.model_name = model_name
         self.prompt_template = prompt_template
@@ -96,6 +109,10 @@ class BiomedicalGenerator:
         self.device = device
         self.backend = backend
         self.local_name = local_name
+        self.followup_template = followup_template
+        self.followup_max_tokens = followup_max_tokens
+        self.context_window = context_window
+        self.seed = seed
 
         self._model = None
         self._tokenizer = None
@@ -141,7 +158,33 @@ class BiomedicalGenerator:
             device=device,
             backend=backend,
             local_name=local_name,
+            followup_template=gen_cfg.get("followup_template"),
+            followup_max_tokens=gen_cfg.get("followup_max_tokens", 16),
+            context_window=gen_cfg.get("context_window", 4096),
+            seed=config.get("seed", 42),
         )
+
+    @property
+    def active_model_name(self) -> str:
+        """The model that actually runs, which differs between backends."""
+        if self.backend == "hf":
+            return self.model_name
+        return self.local_name or self.model_name
+
+    @property
+    def settings_id(self) -> str:
+        """Fingerprint of everything that shapes an answer.
+
+        Saved with each answer so a resumed run cannot silently mix answers
+        produced under different prompts or limits.
+        """
+        settings = [
+            self.backend, self.active_model_name, self.quantization, self.dtype,
+            self.prompt_template, self.followup_template, self.max_new_tokens,
+            self.followup_max_tokens, self.context_window, self.temperature,
+            self.top_p, self.repetition_penalty, self.do_sample, self.seed,
+        ]
+        return hashlib.sha256(json.dumps(settings).encode()).hexdigest()[:12]
 
     # ── Model loading ────────────────────────────────────────────────────
 
@@ -294,16 +337,18 @@ class BiomedicalGenerator:
         evidence_blocks: list[EvidenceBlock],
     ) -> str:
         """Format the prompt with question and evidence."""
+        return self.prompt_template.format(
+            question=question,
+            evidence=self._format_evidence(evidence_blocks),
+        )
+
+    @staticmethod
+    def _format_evidence(evidence_blocks: list[EvidenceBlock]) -> str:
         evidence_parts = []
         for i, block in enumerate(evidence_blocks, 1):
             evidence_parts.append(f"[Source {i} — PMID {block.pmid}]\n{block.text}")
 
-        evidence_str = "\n\n".join(evidence_parts)
-
-        return self.prompt_template.format(
-            question=question,
-            evidence=evidence_str,
-        )
+        return "\n\n".join(evidence_parts)
 
     # ── Generation ───────────────────────────────────────────────────────
 
@@ -328,54 +373,22 @@ class BiomedicalGenerator:
         -------
         GenerationResult
         """
-        if self.backend == "ollama":
-            return self._generate_ollama(question, evidence_blocks, question_pmid)
-        elif self.backend == "mlx":
-            return self._generate_mlx(question, evidence_blocks, question_pmid)
-        else:
-            return self._generate_hf(question, evidence_blocks, question_pmid)
-
-    def _generate_hf(
-        self,
-        question: str,
-        evidence_blocks: list[EvidenceBlock],
-        question_pmid: str = "",
-    ) -> GenerationResult:
-        """Generate using HuggingFace transformers (original CUDA path)."""
-        import time
-
-        import torch
-
-        if self._model is None:
-            self.load_model()
-
-        prompt = self.format_prompt(question, evidence_blocks)
-
-        # Tokenize
-        inputs = self._tokenizer(
-            prompt,
-            return_tensors="pt",
-            truncation=True,
-            max_length=2048,
-        ).to(self._model.device)
-
-        # Generate
         start_time = time.perf_counter()
-        with torch.no_grad():
-            outputs = self._model.generate(
-                **inputs,
-                max_new_tokens=self.max_new_tokens,
-                temperature=self.temperature,
-                top_p=self.top_p,
-                repetition_penalty=self.repetition_penalty,
-                do_sample=self.do_sample,
-                pad_token_id=self._tokenizer.pad_token_id,
-            )
-        gen_time = time.perf_counter() - start_time
+        raw_output, finish_reason = self._complete(
+            self.format_prompt(question, evidence_blocks), self.max_new_tokens
+        )
 
-        # Decode (only the generated part, not the prompt)
-        generated_ids = outputs[0][inputs["input_ids"].shape[1] :]
-        raw_output = self._tokenizer.decode(generated_ids, skip_special_tokens=True)
+        # Ask the same model once for its decision rather than guessing it.
+        followup_output = None
+        if self.followup_template and parse_decision(raw_output) is None:
+            followup_output, _ = self._complete(
+                self.followup_template.format(
+                    question=question,
+                    evidence=self._format_evidence(evidence_blocks),
+                    reasoning=raw_output,
+                ),
+                self.followup_max_tokens,
+            )
 
         return GenerationResult(
             question=question,
@@ -383,37 +396,83 @@ class BiomedicalGenerator:
             evidence_pmids=[b.pmid for b in evidence_blocks],
             evidence_texts=[b.text for b in evidence_blocks],
             retrieval_scores=[b.score for b in evidence_blocks],
-            raw_output=raw_output.strip(),
-            model_name=self.model_name,
-            generation_time=gen_time,
+            raw_output=raw_output,
+            model_name=self.active_model_name,
+            generation_time=time.perf_counter() - start_time,
+            finish_reason=finish_reason,
+            followup_output=followup_output,
+            settings_id=self.settings_id,
         )
 
-    def _generate_ollama(
-        self,
-        question: str,
-        evidence_blocks: list[EvidenceBlock],
-        question_pmid: str = "",
-    ) -> GenerationResult:
-        """Generate using Ollama HTTP API (local Qwen)."""
-        import json
-        import time
+    def _complete(self, prompt: str, max_tokens: int) -> tuple[str, str]:
+        """Run one prompt. Returns (text, "stop" or "length")."""
+        if self.backend == "ollama":
+            return self._complete_ollama(prompt, max_tokens)
+        if self.backend == "mlx":
+            return self._complete_mlx(prompt, max_tokens)
+        return self._complete_hf(prompt, max_tokens)
+
+    def _complete_hf(self, prompt: str, max_tokens: int) -> tuple[str, str]:
+        """HuggingFace transformers (CUDA)."""
+        import torch
+
+        if self._model is None:
+            self.load_model()
+
+        # The chat template already adds the special tokens.
+        text = self._tokenizer.apply_chat_template(
+            [{"role": "user", "content": prompt}],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        inputs = self._tokenizer(
+            text, return_tensors="pt", add_special_tokens=False
+        ).to(self._model.device)
+        n_prompt = inputs["input_ids"].shape[1]
+        if n_prompt + max_tokens > self.context_window:
+            logger.warning(
+                f"Prompt ({n_prompt} tokens) plus answer limit ({max_tokens}) "
+                f"exceeds context_window ({self.context_window})"
+            )
+
+        torch.manual_seed(self.seed)
+        with torch.no_grad():
+            outputs = self._model.generate(
+                **inputs,
+                max_new_tokens=max_tokens,
+                temperature=self.temperature,
+                top_p=self.top_p,
+                repetition_penalty=self.repetition_penalty,
+                do_sample=self.do_sample,
+                pad_token_id=self._tokenizer.pad_token_id,
+            )
+
+        # Decode only the generated part, not the prompt
+        generated_ids = outputs[0][n_prompt:]
+        eos = self._model.generation_config.eos_token_id
+        eos_ids = eos if isinstance(eos, list) else [eos]
+        finished = len(generated_ids) > 0 and int(generated_ids[-1]) in eos_ids
+        output = self._tokenizer.decode(generated_ids, skip_special_tokens=True)
+        return output.strip(), "stop" if finished else "length"
+
+    def _complete_ollama(self, prompt: str, max_tokens: int) -> tuple[str, str]:
+        """Ollama HTTP API (local Qwen). Ollama applies the chat template."""
         import urllib.request
 
         if self._model is None:
             self.load_model()
 
-        prompt = self.format_prompt(question, evidence_blocks)
-        ollama_model = self.local_name or self.model_name
-
         payload = json.dumps({
-            "model": ollama_model,
+            "model": self.active_model_name,
             "prompt": prompt,
             "stream": False,
             "options": {
-                "num_predict": self.max_new_tokens,
+                "num_predict": max_tokens,
+                "num_ctx": self.context_window,
                 "temperature": self.temperature,
                 "top_p": self.top_p,
                 "repeat_penalty": self.repetition_penalty,
+                "seed": self.seed,
             },
         }).encode("utf-8")
 
@@ -422,69 +481,46 @@ class BiomedicalGenerator:
             data=payload,
             headers={"Content-Type": "application/json"},
         )
-
-        start_time = time.perf_counter()
         with urllib.request.urlopen(req, timeout=300) as resp:
             result = json.loads(resp.read().decode())
-        gen_time = time.perf_counter() - start_time
 
-        raw_output = result.get("response", "").strip()
+        return result.get("response", "").strip(), result.get("done_reason", "")
 
-        return GenerationResult(
-            question=question,
-            question_pmid=question_pmid,
-            evidence_pmids=[b.pmid for b in evidence_blocks],
-            evidence_texts=[b.text for b in evidence_blocks],
-            retrieval_scores=[b.score for b in evidence_blocks],
-            raw_output=raw_output,
-            model_name=ollama_model,
-            generation_time=gen_time,
-        )
-
-    def _generate_mlx(
-        self,
-        question: str,
-        evidence_blocks: list[EvidenceBlock],
-        question_pmid: str = "",
-    ) -> GenerationResult:
-        """Generate using Apple MLX (local MedGemma)."""
-        import time
-
+    def _complete_mlx(self, prompt: str, max_tokens: int) -> tuple[str, str]:
+        """Apple MLX (local MedGemma)."""
+        import mlx.core as mx
         import mlx_vlm
+        from mlx_vlm.prompt_utils import apply_chat_template
 
         if self._mlx_model is None:
             self.load_model()
 
-        prompt = self.format_prompt(question, evidence_blocks)
-        mlx_model_name = self.local_name or self.model_name
-
-        start_time = time.perf_counter()
+        formatted = apply_chat_template(
+            self._mlx_processor, self._mlx_model.config, prompt
+        )
+        mx.random.seed(self.seed)
         result = mlx_vlm.generate(
             self._mlx_model,
             self._mlx_processor,
-            prompt=prompt,
-            max_tokens=self.max_new_tokens,
-            temperature=self.temperature if self.temperature > 0 else 0.01,
+            prompt=formatted,
+            max_tokens=max_tokens,
+            temperature=self.temperature,
+            top_p=self.top_p,
+            repetition_penalty=self.repetition_penalty,
+            repetition_context_size=64,  # same window Ollama uses by default
             verbose=False,
         )
-        gen_time = time.perf_counter() - start_time
+        return result.text.strip(), result.finish_reason or ""
 
-        # mlx_vlm.generate returns a GenerationResult object with a .text attribute
-        if hasattr(result, "text"):
-            raw_output = result.text.strip()
-        else:
-            raw_output = str(result).strip()
-
-        return GenerationResult(
-            question=question,
-            question_pmid=question_pmid,
-            evidence_pmids=[b.pmid for b in evidence_blocks],
-            evidence_texts=[b.text for b in evidence_blocks],
-            retrieval_scores=[b.score for b in evidence_blocks],
-            raw_output=raw_output,
-            model_name=mlx_model_name,
-            generation_time=gen_time,
-        )
+    def check_resumable(self, cached: list[dict], path: str | Path) -> None:
+        """Refuse to extend a file of answers made with different settings."""
+        stale = sum(r.get("settings_id") != self.settings_id for r in cached)
+        if stale:
+            raise ValueError(
+                f"{path} has {stale} answers generated with different settings. "
+                f"Move that file elsewhere before generating, or skip generation "
+                f"to keep using it."
+            )
 
     def generate_batch(
         self,
@@ -514,6 +550,7 @@ class BiomedicalGenerator:
         completed_pmids = set()
         if resume and output_path and Path(output_path).exists():
             existing = load_jsonl(output_path)
+            self.check_resumable(existing, output_path)
             completed_pmids = {r["question_pmid"] for r in existing}
             logger.info(f"Resuming: {len(completed_pmids)} questions already completed")
 

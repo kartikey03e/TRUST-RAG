@@ -48,12 +48,14 @@ retrieval:
 
 # ── Generation ───────────────────────────────────────────────────────────────
 generation:
+  context_window: 4096          # prompt + answer tokens; evidence is ~1,300 tokens at most
+  followup_max_tokens: 16       # budget for the decision-only follow-up question
   models:
     medgemma:
       name: "google/medgemma-1.5-4b-it"
       dtype: "float16"
       quantization: null
-      max_new_tokens: 256
+      max_new_tokens: 768
       temperature: 0.1
       top_p: 0.9
       repetition_penalty: 1.1
@@ -65,7 +67,7 @@ generation:
       name: "Qwen/Qwen2.5-7B-Instruct"
       dtype: "float16"
       quantization: "4bit"        # bitsandbytes 4-bit
-      max_new_tokens: 256
+      max_new_tokens: 768
       temperature: 0.1
       top_p: 0.9
       repetition_penalty: 1.1
@@ -82,18 +84,42 @@ generation:
     EVIDENCE:
     {evidence}
 
-    Provide your reasoning based on the evidence, then state your final
-    answer as exactly one of: YES, NO, or MAYBE.
+    Choose between these answers:
+    - YES: the evidence supports a positive answer to the question.
+    - NO: the evidence supports a negative answer, including when it finds no
+      effect, no difference or no association.
+    - MAYBE: the evidence is mixed, or the answer depends on conditions.
+    Judge what the evidence shows overall. A call for further research is not by
+    itself a reason to answer MAYBE.
+
+    Provide your reasoning based on the evidence. Then end your response with
+    exactly one line in this format:
+    FINAL ANSWER: <YES, NO, or MAYBE>
 
     REASONING:
+  # Asked once, only when an answer contains no readable decision.
+  followup_template: |
+    You are a biomedical research expert. You were asked a research question
+    and wrote the reasoning below, but did not state a final answer.
 
-# ── Decision Extraction ─────────────────────────────────────────────────────
-decision_extraction:
-  fallback_model: "facebook/bart-large-mnli"
-  candidate_labels:
-    - "yes"
-    - "no"
-    - "maybe"
+    QUESTION: {question}
+
+    EVIDENCE:
+    {evidence}
+
+    YOUR REASONING:
+    {reasoning}
+
+    Choose between these answers:
+    - YES: the evidence supports a positive answer to the question.
+    - NO: the evidence supports a negative answer, including when it finds no
+      effect, no difference or no association.
+    - MAYBE: the evidence is mixed, or the answer depends on conditions.
+    Judge what the evidence shows overall. A call for further research is not by
+    itself a reason to answer MAYBE.
+
+    Based on this reasoning, what is your final answer? Reply with exactly
+    one word: YES, NO, or MAYBE.
 
 # ── Claim Extraction ────────────────────────────────────────────────────────
 claim_extraction:

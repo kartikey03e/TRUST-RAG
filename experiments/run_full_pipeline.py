@@ -134,20 +134,24 @@ def run_pipeline(
 
         # Cache retrieval results + evidence for generation
         evidence_cache = {}
+        candidate_pmids = {}
         for rec in records:
             pmid = str(rec["pmid"])
             question = rec["question"]
-            blocks = retriever.retrieve(
+            retrieved = retriever.retrieve_with_candidates(
                 question,
-                top_k=config["retrieval"]["evidence_top_k"],
+                candidate_top_k=config["retrieval"]["final_top_k"],
+                evidence_top_k=config["retrieval"]["evidence_top_k"],
             )
-            evidence_cache[pmid] = blocks
+            evidence_cache[pmid] = retrieved["evidence_blocks"]
+            candidate_pmids[pmid] = retrieved["candidate_pmids"]
 
         # Save retrieval details
         retrieval_records = []
         for pmid, blocks in evidence_cache.items():
             retrieval_records.append({
                 "question_pmid": pmid,
+                "candidate_pmids": candidate_pmids[pmid],
                 "evidence_pmids": [b.pmid for b in blocks],
                 "evidence_scores": [round(b.score, 6) for b in blocks],
                 "evidence_texts": [b.text for b in blocks],
@@ -166,8 +170,10 @@ def run_pipeline(
         # Rebuild evidence_cache from cached results
         from src.retriever import EvidenceBlock
         evidence_cache = {}
+        candidate_pmids = {}
         for item in cached:
             pmid = item["question_pmid"]
+            candidate_pmids[pmid] = item["candidate_pmids"]
             blocks = []
             for i in range(len(item["evidence_pmids"])):
                 blocks.append(EvidenceBlock(
@@ -216,15 +222,11 @@ def run_pipeline(
     logger.info("STAGE 5: Decision Extraction")
     logger.info("=" * 60)
 
-    from src.decision_extractor import DecisionExtractor
+    from src.decision_extractor import DecisionExtractor, summarize_decisions
 
     extractor = DecisionExtractor.from_config(config)
-    raw_outputs = [g["raw_output"] for g in gen_outputs]
-
-    with timer("Decision extraction", logger):
-        decisions = extractor.extract_batch(raw_outputs)
-
-    extractor.unload_classifier()
+    decisions = extractor.extract_batch(gen_outputs)
+    all_results["decision_extraction"] = summarize_decisions(gen_outputs, decisions)
 
     # ═══════════════════════════════════════════════════════════════════
     # STAGE 6: Claim Extraction + NLI Verification
@@ -288,7 +290,8 @@ def run_pipeline(
         retrieval_dict = {
             "top1_score": ret_scores[0] if ret_scores else 0.0,
             "score_margin": (ret_scores[0] - ret_scores[1]) if len(ret_scores) > 1 else 0.0,
-            "retrieved_pmids": gen_out.get("evidence_pmids", []),
+            "candidate_pmids": candidate_pmids[pmid],
+            "evidence_pmids": gen_out.get("evidence_pmids", []),
         }
 
         nli_dict = {
@@ -335,6 +338,7 @@ def run_pipeline(
             **tf.to_dict(),
             **tp,
             "predicted_decision": predicted_decisions[i],
+            "decision_method": decisions[i]["method"],
             "gold_decision": gold_labels[i],
             "correct": bool(correct[i]),
         })

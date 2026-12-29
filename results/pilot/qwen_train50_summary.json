@@ -1,0 +1,12 @@
+{
+  "n_answers": 50,
+  "stated": 50,
+  "followup": 0,
+  "unparsed": 0,
+  "unparsed_rate": 0.0,
+  "hit_token_limit": 0,
+  "accuracy": 0.42,
+  "mean_seconds": 10.5,
+  "settings_id": "92b2bb600178",
+  "passed": true
+}

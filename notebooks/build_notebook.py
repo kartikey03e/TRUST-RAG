@@ -316,7 +316,7 @@ clear_gpu_memory()
 """)
 
     # ── CELL 11: Step 6 Decision Extraction & NLI Verification ──────────────────
-    add_md("## Step 6: Decision Extraction & NLI Verification\n1. Extracts decisions (`yes`/`no`/`maybe`) using rule-based parser + zero-shot NLI.\n2. Decomposes answers into atomic claims.\n3. Verifies claims against retrieved evidence using `cross-encoder/nli-deberta-v3-base`.")
+    add_md("## Step 6: Decision Extraction & NLI Verification\n1. Extracts decisions (`yes`/`no`/`maybe`) stated in each answer, or in the follow-up reply; otherwise marks them `unparsed`.\n2. Decomposes answers into atomic claims.\n3. Verifies claims against retrieved evidence using `cross-encoder/nli-deberta-v3-base`.")
     add_code("""from src.decision_extractor import DecisionExtractor
 from src.claim_extractor import ClaimExtractor
 from src.nli_verifier import NLIVerifier
@@ -335,8 +335,7 @@ for m in model_keys:
     gen_outputs = load_jsonl(gen_path)
     
     # 1. Decision extraction
-    raw_outputs = [g["raw_output"] for g in gen_outputs]
-    decisions = extractor.extract_batch(raw_outputs)
+    decisions = extractor.extract_batch(gen_outputs)
     
     # 2. Claim extraction + NLI verification
     verif_results = []
@@ -361,7 +360,6 @@ for m in model_keys:
 
 nli_verifier.unload_model()
 del nli_verifier
-extractor.unload_classifier()
 del extractor
 clear_gpu_memory()
 print("✓ Claim verification complete!")

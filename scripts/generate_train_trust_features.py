@@ -4,7 +4,7 @@ TRUST-RAG: Generate Trust Features for Training Split
 Runs Stages 3 through 7 on the 600-sample training split:
   1. Evidence Retrieval (Hybrid RRF BM25 + MedCPT) -> results/retrieval/train_retrieval.jsonl
   2. Generation (Qwen 2.5 7B via Ollama) -> results/generation/qwen_train_outputs.jsonl
-  3. Decision Extraction (Regex + BART-MNLI)
+  3. Decision Extraction (stated decision, or the follow-up reply)
   4. Claim-level NLI Verification (SciSpaCy + DeBERTa-v3 on MPS) -> results/verification/qwen_train_nli.jsonl
   5. 9-D Trust Feature Construction (MiniLM) -> results/trust/qwen_train_trust.jsonl
 
@@ -26,12 +26,12 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.claim_extractor import ClaimExtractor
 from src.config import get_default_config, resolve_path, set_seed
-from src.decision_extractor import DecisionExtractor
+from src.decision_extractor import DecisionExtractor, summarize_decisions
 from src.generator import BiomedicalGenerator
 from src.nli_verifier import NLIVerifier
 from src.retriever import EvidenceBlock, HybridRetriever
 from src.trust_features import TrustFeatureBuilder
-from src.utils import append_jsonl, get_logger, load_jsonl, save_jsonl, timer
+from src.utils import append_jsonl, get_logger, load_jsonl, save_json, save_jsonl, timer
 
 logger = get_logger("train_pipeline")
 
@@ -76,12 +76,15 @@ def run_train_feature_pipeline(
         with timer("Training Retrieval", logger):
             for i, rec in enumerate(uncached_ret, 1):
                 pmid = str(rec["pmid"])
-                blocks = retriever.retrieve(
+                retrieved = retriever.retrieve_with_candidates(
                     rec["question"],
-                    top_k=config["retrieval"]["evidence_top_k"],
+                    candidate_top_k=config["retrieval"]["final_top_k"],
+                    evidence_top_k=config["retrieval"]["evidence_top_k"],
                 )
+                blocks = retrieved["evidence_blocks"]
                 entry = {
                     "question_pmid": pmid,
+                    "candidate_pmids": retrieved["candidate_pmids"],
                     "evidence_pmids": [b.pmid for b in blocks],
                     "evidence_scores": [round(b.score, 6) for b in blocks],
                     "evidence_texts": [b.text for b in blocks],
@@ -124,6 +127,17 @@ def run_train_feature_pipeline(
     if uncached_gen:
         logger.info(f"Running Qwen generation for {len(uncached_gen)} queries...")
         generator = BiomedicalGenerator.from_config(config, model_key="qwen")
+        generator.check_resumable(list(cached_gens.values()), gen_output_path)
+        nli_cache = results_dir / "verification" / "qwen_train_nli.jsonl"
+        if nli_cache.exists():
+            stale = {n["question_pmid"] for n in load_jsonl(nli_cache)} & {
+                str(r["pmid"]) for r in uncached_gen
+            }
+            if stale:
+                raise ValueError(
+                    f"{nli_cache} already has claim checks for {len(stale)} answers "
+                    f"about to be regenerated. Move that file elsewhere first."
+                )
         generator.load_model()
         with timer("Training Generation", logger):
             for i, rec in enumerate(uncached_gen, 1):
@@ -142,12 +156,15 @@ def run_train_feature_pipeline(
     # ─────────────────────────────────────────────────────────────
     logger.info("Extracting categorical decisions...")
     decision_extractor = DecisionExtractor.from_config(config)
-    pmid_to_pred_decision = {}
-    for pmid, g in cached_gens.items():
-        d = decision_extractor.extract(g["raw_output"])
-        pmid_to_pred_decision[pmid] = d["decision"]
-    decision_extractor.unload_classifier()
-    del decision_extractor
+    gen_outputs = [cached_gens[str(r["pmid"])] for r in records]
+    decisions = decision_extractor.extract_batch(gen_outputs)
+    pmid_to_decision = {
+        g["question_pmid"]: d for g, d in zip(gen_outputs, decisions)
+    }
+    save_json(
+        summarize_decisions(gen_outputs, decisions),
+        gen_dir / "qwen_train_decision_summary.json",
+    )
 
     # ─────────────────────────────────────────────────────────────
     # STAGE 4: Claim Extraction & NLI Verification
@@ -240,13 +257,14 @@ def run_train_feature_pipeline(
             question_pmid=pmid,
         )
 
-        pred_dec = pmid_to_pred_decision.get(pmid, "")
+        pred_dec = pmid_to_decision[pmid]["decision"]
         gold_dec = pmid_to_gold.get(pmid, "")
         is_correct = (pred_dec.lower() == gold_dec.lower()) if (pred_dec and gold_dec) else False
 
         trust_records.append({
             **tf.to_dict(),
             "predicted_decision": pred_dec,
+            "decision_method": pmid_to_decision[pmid]["method"],
             "gold_decision": gold_dec,
             "correct": is_correct,
         })
