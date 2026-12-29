@@ -1,0 +1,8 @@
+# Only what the dashboard needs; the full pipeline uses ../requirements.txt
+streamlit>=1.50
+plotly>=6.0
+pandas>=2.0
+scikit-learn>=1.4,<1.14
+numpy>=1.24
+pyyaml>=6.0
+jsonlines>=4.0
