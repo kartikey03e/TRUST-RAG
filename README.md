@@ -60,7 +60,7 @@ python experiments/generate_figures.py --split val
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -r dashboard/requirements.txt
-.venv/bin/streamlit run dashboard/app.py
+.venv/bin/streamlit run dashboard/app.py --server.address localhost
 ```
 
 Opens at http://localhost:8501. It only reads the files in `results/`.
